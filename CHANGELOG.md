@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5
+
+- 首个 npm 发布版本，支持 `pi install npm:pi-bg-watch`
+- CI 增加类型检查与打包内容校验；推送 `v*` tag 后由 GitHub Actions 以 OIDC 发布
+
 ## 0.1.4
 
 - 通用进度源：log/file、heartbeat、tmux/pty；空日志按任务是否仍在运行区分提示；tmux 异步读取；output 的 log_file 可覆盖已记录来源
