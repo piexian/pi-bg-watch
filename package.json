@@ -5,17 +5,41 @@
   "keywords": ["pi-package", "pi-extension", "background", "process", "watcher"],
   "type": "module",
   "license": "MIT",
-  "author": "Earendil",
+  "author": "piexian (https://github.com/piexian)",
+  "homepage": "https://github.com/piexian/pi-bg-watch#readme",
+  "bugs": {
+    "url": "https://github.com/piexian/pi-bg-watch/issues"
+  },
   "repository": {
     "type": "git",
-    "url": "https://github.com/earendil-works/pi-bg-watch.git"
+    "url": "https://github.com/piexian/pi-bg-watch.git"
+  },
+  "files": [
+    "extensions",
+    "README.md",
+    "README_EN.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
   },
   "pi": {
     "extensions": ["./extensions"]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.5.0",
     "@earendil-works/pi-tui": ">=1.5.0",
     "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
+    "@types/node": "^26.6.11",
+    "typebox": "^1.4.7",
+    "typescript": "^7.0.2"
   }
 }

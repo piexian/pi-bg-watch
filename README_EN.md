@@ -30,6 +30,12 @@ Watches background processes and automatically notifies the session when they ex
 ## Install
 
 ```bash
+pi install npm:pi-bg-watch
+```
+
+Or install from git:
+
+```bash
 pi install git:github.com/piexian/pi-bg-watch
 ```
 

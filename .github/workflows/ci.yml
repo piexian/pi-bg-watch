@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - run: npm ci
+
+      - run: npm run typecheck
+
+      - name: Verify tarball contents
+        run: |
+          npm pack --dry-run --json > pack.json
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+
+            // npm >= 12 reports an object keyed by package name, earlier versions report an array.
+            const report = JSON.parse(readFileSync("pack.json", "utf8"));
+            const pkg = Array.isArray(report) ? report[0] : Object.values(report)[0];
+            const allowed = ["package.json", "LICENSE", "README.md", "README_EN.md", "CHANGELOG.md"];
+            const unexpected = pkg.files
+              .map((file) => file.path)
+              .filter((path) => !allowed.includes(path) && !path.startsWith("extensions/"));
+
+            if (unexpected.length > 0) {
+              console.error("Unexpected files in tarball:", unexpected);
+              process.exit(1);
+            }
+
+            console.log(`Tarball ok: ${pkg.files.length} files, ${pkg.size} bytes`);
+          '

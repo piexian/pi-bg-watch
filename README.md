@@ -30,6 +30,12 @@ pi 编码代理的后台任务生命周期管理扩展。
 ## 安装
 
 ```bash
+pi install npm:pi-bg-watch
+```
+
+或从 git 安装：
+
+```bash
 pi install git:github.com/piexian/pi-bg-watch
 ```
 
