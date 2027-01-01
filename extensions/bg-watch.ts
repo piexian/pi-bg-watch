@@ -21,15 +21,18 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { Key, matchesKey, replaceControlCharacters, ScrollView, stripTerminalSequences, Text, truncateToWidth, type TUI, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { execFile, spawn } from "node:child_process";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const STATE_DIR = join(homedir(), ".pi", "agent", "bg-watch");
+const DEFAULT_STATE_DIR = join(homedir(), ".pi", "agent", "bg-watch");
 const WATCH_INTERVAL_MS = 3_000; // watcher poll interval
 const CHECK_INTERVAL_MS = 2_000; // extension done-file consume interval
 const MAX_WATCH_MS = 12 * 60 * 60 * 1000; // 12h safety timeout
 const KILL_GRACE_MS = 5_000; // grace period after SIGTERM before SIGKILL
+export const DONE_RETENTION_MS = 24 * 60 * 60 * 1000;
+export const CORRUPT_GRACE_MS = 60 * 1000;
 const LOG_TAIL_BYTES = 32 * 1024;
 const LOG_TAIL_LINES = 80;
 const WIDGET_LOG_LINES = 3;
@@ -75,9 +78,9 @@ type WatchRecord = {
 	pid: number;
 	label: string;
 	sessionId?: string; // owning session
+	ownerPid?: number; // pi process that created the record
 	logFile?: string;
 	progressSource?: ProgressSource;
-	quiet?: boolean;
 	startedAt: number;
 	watcherPid?: number; // watcher subprocess PID, for cleanup on cancel
 	command?: string; // optional: original command description
@@ -91,16 +94,20 @@ type DoneRecord = WatchRecord & {
 
 // ─── Path Helpers ──────────────────────────────────────────
 
-function statePath(pid: number): string {
-	return join(STATE_DIR, `${pid}.json`);
+function getStateDir(): string {
+	return process.env.PI_BG_WATCH_STATE_DIR || DEFAULT_STATE_DIR;
 }
 
-function donePath(pid: number): string {
-	return join(STATE_DIR, `${pid}.done.json`);
+function statePath(pid: number, stateDir = getStateDir()): string {
+	return join(stateDir, `${pid}.json`);
 }
 
-function ensureDir(): void {
-	mkdirSync(STATE_DIR, { recursive: true });
+function donePath(pid: number, stateDir = getStateDir()): string {
+	return join(stateDir, `${pid}.done.json`);
+}
+
+function ensureDir(stateDir = getStateDir()): void {
+	mkdirSync(stateDir, { recursive: true });
 }
 
 // ─── Process Helpers ───────────────────────────────────────
@@ -121,6 +128,142 @@ function killPid(pid: number, signal: NodeJS.Signals = "SIGTERM"): boolean {
 	} catch {
 		return false;
 	}
+}
+
+function removeFile(filePath: string): void {
+	try { unlinkSync(filePath); } catch { /* ignore files removed by another process */ }
+}
+
+export function atomicWriteJson(filePath: string, value: unknown): void {
+	const content = JSON.stringify(value);
+	if (content === undefined) throw new Error(`无法序列化状态文件：${filePath}`);
+	const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tempPath, content, "utf8");
+		renameSync(tempPath, filePath);
+	} catch (error) {
+		removeFile(tempPath);
+		throw error;
+	}
+}
+
+function isFiniteTimestamp(value: unknown): value is number {
+	return typeof value === "number" && Number.isFinite(value);
+}
+
+function isOlderThan(filePath: string, timestamp: unknown, ageMs: number): boolean {
+	let referenceTime: number | undefined;
+	if (isFiniteTimestamp(timestamp)) referenceTime = timestamp;
+	else {
+		try { referenceTime = statSync(filePath).mtimeMs; } catch { return false; }
+	}
+	return Date.now() - referenceTime > ageMs;
+}
+
+export function cleanupStaleRecords(currentSessionId: string | undefined, stateDir = getStateDir()): void {
+	ensureDir(stateDir);
+	for (const f of readdirSync(stateDir)) {
+		const filePath = join(stateDir, f);
+		if (f.endsWith(".tmp")) {
+			if (isOlderThan(filePath, undefined, CORRUPT_GRACE_MS)) removeFile(filePath);
+			continue;
+		}
+		if (!f.endsWith(".json") || f.endsWith(".done.json")) continue;
+		try {
+			const rec = JSON.parse(readFileSync(filePath, "utf8")) as WatchRecord;
+			if (currentSessionId !== undefined && rec.sessionId === currentSessionId) continue;
+			const processDead = !isAlive(rec.pid);
+			const watcherDead = !rec.watcherPid || !isAlive(rec.watcherPid);
+			const ownerPid = typeof rec.ownerPid === "number" && rec.ownerPid > 0 ? rec.ownerPid : undefined;
+			const ownerDead = !ownerPid || !isAlive(ownerPid);
+			const missingOwnerIsOld = ownerPid !== undefined || isOlderThan(filePath, undefined, CORRUPT_GRACE_MS);
+			if (processDead && watcherDead && ownerDead && missingOwnerIsOld) removeFile(filePath);
+		} catch {
+			if (isOlderThan(filePath, undefined, CORRUPT_GRACE_MS)) removeFile(filePath);
+		}
+	}
+
+	for (const f of readdirSync(stateDir)) {
+		if (!f.endsWith(".done.json")) continue;
+		const filePath = join(stateDir, f);
+		try {
+			const rec = JSON.parse(readFileSync(filePath, "utf8")) as DoneRecord;
+			if (currentSessionId !== undefined && rec.sessionId === currentSessionId) continue;
+			const ownerPid = typeof rec.ownerPid === "number" && rec.ownerPid > 0 ? rec.ownerPid : undefined;
+			if ((!ownerPid || !isAlive(ownerPid)) && isOlderThan(filePath, rec.finishedAt, DONE_RETENTION_MS)) removeFile(filePath);
+		} catch {
+			if (isOlderThan(filePath, undefined, CORRUPT_GRACE_MS)) removeFile(filePath);
+		}
+	}
+}
+
+export function hasDoneForSession(currentSessionId: string | undefined, stateDir = getStateDir()): boolean {
+	if (!currentSessionId) return false;
+	ensureDir(stateDir);
+	for (const f of readdirSync(stateDir)) {
+		if (!f.endsWith(".done.json")) continue;
+		try {
+			const rec = JSON.parse(readFileSync(join(stateDir, f), "utf8")) as DoneRecord;
+			if (rec.sessionId === currentSessionId) return true;
+		} catch { /* cleanupStaleRecords applies the corruption grace period */ }
+	}
+	return false;
+}
+
+type DoneCheckerOptions = {
+	consumeDone: () => DoneRecord[];
+	notifyDone: (done: DoneRecord) => Promise<void>;
+	listActive: () => WatchRecord[];
+	hasPendingDone: () => boolean;
+	refreshUI: () => void;
+	intervalMs: number;
+};
+
+export function createDoneChecker(options: DoneCheckerOptions): {
+	start: () => void;
+	stop: () => void;
+	tick: () => Promise<void>;
+} {
+	let timer: ReturnType<typeof setInterval> | null = null;
+	let running = false;
+
+	const tick = async (): Promise<void> => {
+		if (running) return;
+		running = true;
+		try {
+			while (true) {
+				const doneRecords = options.consumeDone();
+				if (doneRecords.length === 0) break;
+				for (const done of doneRecords) {
+					try {
+						await options.notifyDone(done);
+					} catch (error) {
+						console.error(`[bg-watch] 完成通知失败（PID ${done.pid}）：`, error);
+					}
+				}
+			}
+			options.refreshUI();
+			if (options.listActive().length === 0 && !options.hasPendingDone()) stop();
+		} catch (error) {
+			console.error("[bg-watch] checker 运行失败：", error);
+		} finally {
+			running = false;
+		}
+	};
+
+	const start = (): void => {
+		if (timer) return;
+		timer = setInterval(() => { void tick(); }, options.intervalMs);
+		timer.unref?.();
+	};
+
+	const stop = (): void => {
+		if (!timer) return;
+		clearInterval(timer);
+		timer = null;
+	};
+
+	return { start, stop, tick };
 }
 
 // Unified progress snapshot: widget, panel, output, and completion all read through here.
@@ -418,7 +561,14 @@ const timer = setInterval(() => {
     let record = {};
     try { record = JSON.parse(fs.readFileSync(recordPath, "utf8")); } catch {}
     const done = { ...record, exitCode: null, finishedAt: Date.now(), timedOut };
-    fs.writeFileSync(path.join(stateDir, pid + ".done.json"), JSON.stringify(done));
+    const donePath = path.join(stateDir, pid + ".done.json");
+    const tempPath = donePath + "." + process.pid + "." + Date.now() + "." + Math.random().toString(16).slice(2) + ".tmp";
+    try {
+      fs.writeFileSync(tempPath, JSON.stringify(done));
+      fs.renameSync(tempPath, donePath);
+    } finally {
+      try { fs.unlinkSync(tempPath); } catch {}
+    }
     try { fs.unlinkSync(recordPath); } catch {}
     process.exit(0);
   }
@@ -429,7 +579,6 @@ const timer = setInterval(() => {
 
 export default function (pi: ExtensionAPI) {
 	ensureDir();
-	let checkTimer: ReturnType<typeof setInterval> | null = null;
 	let currentSessionId: string | undefined;
 	type UiRef = Pick<ExtensionContext["ui"], "setStatus" | "setWidget"> & { isTui: boolean };
 
@@ -791,17 +940,44 @@ export default function (pi: ExtensionAPI) {
 	// ── Internal Methods ──
 
 	function startWatcher(record: WatchRecord): number {
-		ensureDir();
-		const watcher = spawn(
-			process.execPath,
-			["-e", WATCHER_SOURCE, String(record.pid), STATE_DIR, String(WATCH_INTERVAL_MS), String(MAX_WATCH_MS)],
-			{ detached: true, stdio: "ignore" },
-		);
+		const stateDir = getStateDir();
+		const recordPath = statePath(record.pid, stateDir);
+		ensureDir(stateDir);
+		atomicWriteJson(recordPath, record);
+
+		let watcher: ReturnType<typeof spawn>;
+		try {
+			watcher = spawn(
+				process.execPath,
+				["-e", WATCHER_SOURCE, String(record.pid), stateDir, String(WATCH_INTERVAL_MS), String(MAX_WATCH_MS)],
+				{ detached: true, stdio: "ignore" },
+			);
+		} catch (error) {
+			removeFile(recordPath);
+			throw new Error(`bg-watch watcher 启动失败：${String(error)}`);
+		}
+
+		const watcherPid = watcher.pid;
+		if (typeof watcherPid !== "number" || watcherPid <= 0) {
+			watcher.kill();
+			removeFile(recordPath);
+			throw new Error("bg-watch watcher 启动失败：没有有效的 watcher PID");
+		}
+		watcher.once("error", (error) => {
+			const current = loadRecord(record.pid);
+			if (current?.sessionId === record.sessionId && current?.startedAt === record.startedAt) removeFile(recordPath);
+			console.error(`[bg-watch] watcher 启动失败（PID ${record.pid}）：`, error);
+		});
+		try {
+			record.watcherPid = watcherPid;
+			atomicWriteJson(recordPath, record);
+		} catch (error) {
+			watcher.kill();
+			removeFile(recordPath);
+			throw new Error(`bg-watch watcher 状态写入失败：${String(error)}`);
+		}
 		watcher.unref();
-		// record watcher PID for cleanup on cancel
-		record.watcherPid = watcher.pid;
-		writeFileSync(statePath(record.pid), JSON.stringify(record));
-		return watcher.pid ?? -1;
+		return watcherPid;
 	}
 
 	function removeWatch(pid: number): void {
@@ -811,7 +987,7 @@ export default function (pi: ExtensionAPI) {
 			killPid(rec.watcherPid, "SIGKILL");
 		}
 		// clean up state file
-		try { unlinkSync(statePath(pid)); } catch { /* ignore if missing */ }
+		removeFile(statePath(pid));
 	}
 
 	function loadRecord(pid: number): WatchRecord | null {
@@ -824,12 +1000,14 @@ export default function (pi: ExtensionAPI) {
 
 	/** List active watches belonging to the current session only */
 	function listActive(): WatchRecord[] {
-		ensureDir();
-		return readdirSync(STATE_DIR)
+		if (!currentSessionId) return [];
+		const stateDir = getStateDir();
+		ensureDir(stateDir);
+		return readdirSync(stateDir)
 			.filter((f) => f.endsWith(".json") && !f.endsWith(".done.json"))
 			.map((f) => {
 				try {
-					return JSON.parse(readFileSync(join(STATE_DIR, f), "utf8")) as WatchRecord;
+					return JSON.parse(readFileSync(join(stateDir, f), "utf8")) as WatchRecord;
 				} catch {
 					return null;
 				}
@@ -839,52 +1017,21 @@ export default function (pi: ExtensionAPI) {
 
 	/** Consume done files belonging to the current session only */
 	function consumeDone(): DoneRecord[] {
-		ensureDir();
+		if (!currentSessionId) return [];
+		const stateDir = getStateDir();
+		ensureDir(stateDir);
 		const out: DoneRecord[] = [];
-		for (const f of readdirSync(STATE_DIR)) {
+		for (const f of readdirSync(stateDir)) {
 			if (!f.endsWith(".done.json")) continue;
 			try {
-				const rec = JSON.parse(readFileSync(join(STATE_DIR, f), "utf8")) as DoneRecord;
+				const rec = JSON.parse(readFileSync(join(stateDir, f), "utf8")) as DoneRecord;
 				if (rec.sessionId === currentSessionId) {
 					out.push(rec);
-					unlinkSync(join(STATE_DIR, f));
+					removeFile(join(stateDir, f));
 				}
 			} catch { /* ignore corrupt files */ }
 		}
 		return out;
-	}
-
-	/** Clean up stale records from dead sessions (watcher dead + process dead) */
-	function cleanupStaleRecords(): void {
-		ensureDir();
-		for (const f of readdirSync(STATE_DIR)) {
-			if (!f.endsWith(".json") || f.endsWith(".done.json")) continue;
-			try {
-				const rec = JSON.parse(readFileSync(join(STATE_DIR, f), "utf8")) as WatchRecord;
-				if (rec.sessionId === currentSessionId) continue; // ours
-				const watcherDead = !rec.watcherPid || !isAlive(rec.watcherPid);
-				const processDead = !isAlive(rec.pid);
-				if (watcherDead && processDead) {
-					unlinkSync(join(STATE_DIR, f));
-				}
-			} catch {
-				// corrupt file, remove it
-				try { unlinkSync(join(STATE_DIR, f)); } catch {}
-			}
-		}
-		// also clean orphaned done files from other sessions
-		for (const f of readdirSync(STATE_DIR)) {
-			if (!f.endsWith(".done.json")) continue;
-			try {
-				const rec = JSON.parse(readFileSync(join(STATE_DIR, f), "utf8")) as DoneRecord;
-				if (rec.sessionId !== currentSessionId) {
-					const processDead = !isAlive(rec.pid);
-					if (processDead) unlinkSync(join(STATE_DIR, f));
-				}
-			} catch {
-				try { unlinkSync(join(STATE_DIR, f)); } catch {}
-			}
-		}
 	}
 
 	async function notifyDone(done: DoneRecord): Promise<void> {
@@ -920,22 +1067,17 @@ export default function (pi: ExtensionAPI) {
 		}, { deliverAs: "steer", triggerTurn: true });
 	}
 
+	const checker = createDoneChecker({
+		consumeDone,
+		notifyDone,
+		listActive,
+		hasPendingDone: () => hasDoneForSession(currentSessionId),
+		refreshUI,
+		intervalMs: CHECK_INTERVAL_MS,
+	});
+
 	function startChecker(): void {
-		if (checkTimer) return;
-		checkTimer = setInterval(() => {
-			void (async () => {
-				for (const done of consumeDone()) {
-					if (!done.quiet) await notifyDone(done);
-				}
-				refreshUI();
-				if (listActive().length === 0 && checkTimer) {
-					clearInterval(checkTimer);
-					checkTimer = null;
-					refreshUI();
-				}
-			})();
-		}, CHECK_INTERVAL_MS);
-		checkTimer.unref?.();
+		checker.start();
 	}
 
 	function formatDuration(ms: number): string {
@@ -1014,7 +1156,6 @@ export default function (pi: ExtensionAPI) {
 				path: Type.Optional(Type.String({ description: "log/file/heartbeat 的文件路径" })),
 				target: Type.Optional(Type.String({ description: "tmux/pty 的 capture-pane 目标，例如 session:window.pane" })),
 			})),
-			quiet: Type.Optional(Type.Boolean({ description: "为 true 时完成不发提醒（默认 false）" })),
 			lines: Type.Optional(Type.Number({ description: "output 时读取的尾部行数（默认 30）" })),
 			command: Type.Optional(Type.String({ description: "可选：原始命令描述，便于 list 时识别" })),
 		}),
@@ -1064,11 +1205,17 @@ export default function (pi: ExtensionAPI) {
 					if (existsSync(dp)) {
 						try {
 							const done = JSON.parse(readFileSync(dp, "utf8")) as DoneRecord;
-							unlinkSync(dp);
-							if (!done.quiet) await notifyDone(done);
-						} catch { /* corrupt file, just delete */ try { unlinkSync(dp); } catch {} }
-						refreshUI();
-						return { content: [{ type: "text", text: `PID ${pid} 已退出，完成通知已补发。无需重新挂监控。` }], details: undefined };
+							if (currentSessionId && done.sessionId === currentSessionId) {
+								removeFile(dp);
+								await notifyDone(done);
+								refreshUI();
+								return { content: [{ type: "text", text: `PID ${pid} 已退出，完成通知已补发。无需重新挂监控。` }], details: undefined };
+							}
+						} catch (error) {
+							console.error(`[bg-watch] 完成文件暂时无法补发（PID ${pid}）：`, error);
+							refreshUI();
+							return { content: [{ type: "text", text: `PID ${pid} 的完成文件暂时无法处理，文件将保留并稍后重试。` }], details: undefined, isError: true };
+						}
 					}
 					return { content: [{ type: "text", text: `PID ${pid} 不存在或已退出，无法挂监控。` }], details: undefined, isError: true };
 				}
@@ -1083,7 +1230,7 @@ export default function (pi: ExtensionAPI) {
 					sessionId: currentSessionId,
 					logFile: params.log_file ?? ((progressSource?.type === "log" || progressSource?.type === "file") ? progressSource.path : undefined),
 					progressSource,
-					quiet: params.quiet,
+					ownerPid: process.pid,
 					startedAt: Date.now(),
 					command: params.command,
 				};
@@ -1229,7 +1376,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(`PID ${pid} 已在监控中`, "warning");
 					return;
 				}
-				startWatcher({ pid, label, sessionId: currentSessionId, startedAt: Date.now() });
+				startWatcher({ pid, label, sessionId: currentSessionId, ownerPid: process.pid, startedAt: Date.now() });
 				startChecker();
 				refreshUI();
 				ctx.ui.notify(`已监控 PID ${pid}（${label}）`, "info");
@@ -1252,7 +1399,7 @@ export default function (pi: ExtensionAPI) {
 				const label = parts.slice(2).join(" ") || `PID ${pid}`;
 				if (!isAlive(pid)) { ctx.ui.notify(`PID ${pid} 不存在或已退出`, "error"); return; }
 				if (loadRecord(pid)) { ctx.ui.notify(`PID ${pid} 已在监控中`, "warning"); return; }
-				startWatcher({ pid, label, sessionId: currentSessionId, startedAt: Date.now() });
+				startWatcher({ pid, label, sessionId: currentSessionId, ownerPid: process.pid, startedAt: Date.now() });
 				startChecker();
 				refreshUI();
 				ctx.ui.notify(`已监控 PID ${pid}（${label}）`, "info");
@@ -1325,24 +1472,30 @@ export default function (pi: ExtensionAPI) {
 			};
 		}
 
-		// clean up stale records from dead sessions
-		cleanupStaleRecords();
+		// Persistent sessions may clean records left by other sessions. Temporary sessions must not.
+		if (ctx.sessionManager.getSessionFile()) cleanupStaleRecords(currentSessionId);
 
 		// consume done files for THIS session only
 		tmuxDidUpdate = () => refreshUI();
-		const pending = consumeDone();
-		for (const done of pending) {
-			if (!done.quiet) await notifyDone(done);
+		while (true) {
+			const pending = consumeDone();
+			if (pending.length === 0) break;
+			for (const done of pending) {
+				try {
+					await notifyDone(done);
+				} catch (error) {
+					console.error(`[bg-watch] 完成通知失败（PID ${done.pid}）：`, error);
+				}
+			}
 		}
-		if (listActive().length > 0) startChecker();
+		if (listActive().length > 0 || hasDoneForSession(currentSessionId)) startChecker();
 		refreshUI();
 	});
 
 	pi.on("session_shutdown", () => {
 		tmuxDidUpdate = undefined;
 		tmuxCaptureCache.clear();
-		if (checkTimer) clearInterval(checkTimer);
-		checkTimer = null;
+		checker.stop();
 		if (uiRef) {
 			uiRef.setStatus("bg-watch", undefined);
 			uiRef.setWidget("bg-watch", undefined);

@@ -86,7 +86,7 @@ bg_watch({ action: "kill", pid: 12345 })
 3. 扩展的 checker（2s 间隔）消费 done 文件，通过 `pi.sendMessage(msg, { deliverAs: "steer", triggerTurn: true })` 注入完成消息
 4. Agent 收到系统消息后自动处理——无需用户输入
 
-状态文件存放在 `~/.pi/agent/bg-watch/`。
+状态文件默认存放在 `~/.pi/agent/bg-watch/`；需要隔离运行时可通过 `PI_BG_WATCH_STATE_DIR` 指定其他目录。
 
 ## 防轮询设计
 
