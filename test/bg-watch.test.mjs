@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { Key } from "@earendil-works/pi-tui";
 
 const stateDir = await mkdtemp(join(tmpdir(), "pi-bg-watch-test-"));
 process.env.PI_BG_WATCH_STATE_DIR = stateDir;
@@ -47,12 +48,14 @@ async function waitFor(predicate, timeoutMs = 12_000) {
 function createFakePi() {
 	const tools = new Map();
 	const handlers = new Map();
+	const shortcuts = new Map();
 	const messages = [];
 	return {
 		tools,
 		handlers,
+		shortcuts,
 		messages,
-		registerShortcut() {},
+		registerShortcut(key, options) { shortcuts.set(key, options); },
 		registerTool(tool) { tools.set(tool.name, tool); },
 		registerCommand() {},
 		on(event, handler) { handlers.set(event, handler); },
@@ -60,15 +63,45 @@ function createFakePi() {
 	};
 }
 
-async function startSession(pi, sessionId, sessionFile) {
+function createFakeUi(tuiMode = "fullscreen") {
+	let statusText;
+	let widgetValue;
+	let widgetComponent;
+	let renderRequests = 0;
+	const tui = {
+		mode: tuiMode,
+		terminal: { rows: 40, columns: 120 },
+		requestRender() { renderRequests += 1; },
+	};
+	const theme = {
+		fg(_color, text) { return text; },
+	};
+	return {
+		get statusText() { return statusText; },
+		get widgetValue() { return widgetValue; },
+		get widgetComponent() { return widgetComponent; },
+		get renderRequests() { return renderRequests; },
+		tui,
+		ui: {
+			setStatus(_key, text) { statusText = text; },
+			setWidget(_key, content) {
+				widgetValue = content;
+				widgetComponent = typeof content === "function" ? content(tui, theme) : undefined;
+			},
+			notify() {},
+		},
+	};
+}
+
+async function startSession(pi, sessionId, sessionFile, options = {}) {
 	await pi.handlers.get("session_start")({}, {
-		hasUI: false,
-		mode: "rpc",
+		hasUI: options.hasUI ?? false,
+		mode: options.mode ?? "rpc",
 		sessionManager: {
 			getSessionId: () => sessionId,
 			getSessionFile: () => sessionFile,
 		},
-		ui: {},
+		ui: options.ui ?? {},
 	});
 }
 
@@ -404,6 +437,174 @@ test("PID reuse keeps both done files and matches status and re-watch by session
 	assert.deepEqual(JSON.parse(await readFile(filePath(`${pid}.done.json`), "utf8")), oldDone);
 
 	pi.handlers.get("session_shutdown")();
+});
+
+test("TUI widget starts collapsed to a single header row and supports fullscreen click toggles", async () => {
+	await rm(stateDir, { recursive: true, force: true });
+	const logPath = join(stateDir, "task-a.log");
+	await mkdir(stateDir, { recursive: true });
+	await writeFile(logPath, "line-1\nline-2\nline-3\n", "utf8");
+
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+	const pid = child.pid;
+	assert.ok(pid);
+
+	const pi = createFakePi();
+	const fakeUi = createFakeUi("fullscreen");
+	installExtension(pi);
+	await startSession(pi, "session-tui-click", "/tmp/pi-bg-watch-tui-click.json", {
+		hasUI: true,
+		mode: "tui",
+		ui: fakeUi.ui,
+	});
+
+	const tool = pi.tools.get("bg_watch");
+	assert.ok(tool);
+	try {
+		await tool.execute("test", { action: "watch", pid, label: "构建任务", log_file: logPath });
+		const widget = fakeUi.widgetComponent;
+		assert.ok(widget);
+
+		const collapsedLines = widget.render(120);
+		assert.equal(collapsedLines.length, 1);
+		assert.match(collapsedLines[0], /▸ bg-watch · 1\/1 running · 点击展开列表/);
+
+		// Clicking below header while collapsed is ignored.
+		assert.equal(widget.handleMouse({ type: "click", button: "left", x: 1, y: 1 }), undefined);
+
+		// Clicking row 0 expands the task list while keeping task summaries collapsed.
+		assert.deepEqual(widget.handleMouse({ type: "click", button: "left", x: 1, y: 0 }), { handled: true });
+		const expandedListLines = widget.render(120);
+		assert.equal(expandedListLines.length, 2);
+		assert.match(expandedListLines[0], /▾ bg-watch · 1\/1 running · 点击标题收起 · 点击任务看摘要/);
+		assert.match(expandedListLines[1], /▸ ● PID /);
+		assert.match(expandedListLines[1], /构建任务/);
+
+		// Clicking row 1 expands that task's 3-line summary.
+		assert.deepEqual(widget.handleMouse({ type: "click", button: "left", x: 1, y: 1 }), { handled: true });
+		const expandedSummaryLines = widget.render(120);
+		assert.equal(expandedSummaryLines.length, 5);
+		assert.match(expandedSummaryLines[1], /▾ ● PID /);
+		assert.match(expandedSummaryLines[2], /line-1/);
+		assert.match(expandedSummaryLines[4], /line-3/);
+
+		// Clicking row 0 collapses everything back to a single header row.
+		assert.deepEqual(widget.handleMouse({ type: "click", button: "left", x: 1, y: 0 }), { handled: true });
+		const recollapsedLines = widget.render(120);
+		assert.equal(recollapsedLines.length, 1);
+		assert.match(recollapsedLines[0], /▸ bg-watch · 1\/1 running · 点击展开列表/);
+	} finally {
+		await tool.execute("test", { action: "cancel", pid });
+		child.kill("SIGKILL");
+		pi.handlers.get("session_shutdown")();
+	}
+});
+
+test("Ctrl+Shift+B cycles collapsed -> list -> all summaries -> collapsed and resets after tasks clear", async () => {
+	await rm(stateDir, { recursive: true, force: true });
+	const logPath = join(stateDir, "task-cycle.log");
+	await mkdir(stateDir, { recursive: true });
+	await writeFile(logPath, "alpha\nbeta\n", "utf8");
+
+	const child1 = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+	const child2 = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+	const pid1 = child1.pid;
+	const pid2 = child2.pid;
+	assert.ok(pid1 && pid2);
+
+	const pi = createFakePi();
+	const fakeUi = createFakeUi("inline");
+	installExtension(pi);
+	await startSession(pi, "session-tui-cycle", "/tmp/pi-bg-watch-tui-cycle.json", {
+		hasUI: true,
+		mode: "tui",
+		ui: fakeUi.ui,
+	});
+
+	const tool = pi.tools.get("bg_watch");
+	const shortcut = pi.shortcuts.get(Key.ctrlShift("b"));
+	assert.ok(tool);
+	assert.ok(shortcut);
+	try {
+		await tool.execute("test", { action: "watch", pid: pid1, label: "任务一", log_file: logPath });
+		await tool.execute("test", { action: "watch", pid: pid2, label: "任务二", log_file: logPath });
+		const widget = fakeUi.widgetComponent;
+		assert.ok(widget);
+
+		// State 0: collapsed by default.
+		const state0 = widget.render(120);
+		assert.equal(state0.length, 1);
+		assert.match(state0[0], /▸ bg-watch · 2\/2 running · Ctrl\+Shift\+B 展开列表/);
+
+		// State 1: expanded task list, summaries collapsed.
+		shortcut.handler();
+		const state1 = widget.render(120);
+		assert.equal(state1.length, 3);
+		assert.match(state1[0], /▾ bg-watch · 2\/2 running · Ctrl\+Shift\+B 切换摘要\/收起/);
+		assert.match(state1[1], /▸ ● PID /);
+		assert.match(state1[2], /▸ ● PID /);
+
+		// State 2: all task summaries expanded.
+		shortcut.handler();
+		const state2 = widget.render(120);
+		assert.equal(state2.length, 7);
+		assert.ok(state2.some((line) => line.includes("alpha")));
+		assert.ok(state2.some((line) => line.includes("beta")));
+
+		// State 3: back to single-line collapsed header.
+		shortcut.handler();
+		const state3 = widget.render(120);
+		assert.equal(state3.length, 1);
+		assert.match(state3[0], /▸ bg-watch · 2\/2 running/);
+
+		// Expand, then clear all tasks; next watched task should start collapsed again.
+		shortcut.handler();
+		assert.equal(widget.render(120).length, 3);
+		await tool.execute("test", { action: "cancel", pid: pid1 });
+		await tool.execute("test", { action: "cancel", pid: pid2 });
+		assert.equal(fakeUi.widgetValue, undefined);
+
+		await tool.execute("test", { action: "watch", pid: pid1, label: "重新挂的任务", log_file: logPath });
+		const resetLines = fakeUi.widgetComponent.render(120);
+		assert.equal(resetLines.length, 1);
+		assert.match(resetLines[0], /▸ bg-watch · 1\/1 running/);
+	} finally {
+		await tool.execute("test", { action: "cancel", pid: pid1 });
+		await tool.execute("test", { action: "cancel", pid: pid2 });
+		child1.kill("SIGKILL");
+		child2.kill("SIGKILL");
+		pi.handlers.get("session_shutdown")();
+	}
+});
+
+test("RPC mode widget keeps full task lines without collapsing to header only", async () => {
+	await rm(stateDir, { recursive: true, force: true });
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+	const pid = child.pid;
+	assert.ok(pid);
+
+	const pi = createFakePi();
+	const fakeUi = createFakeUi("fullscreen");
+	installExtension(pi);
+	await startSession(pi, "session-rpc-widget", "/tmp/pi-bg-watch-rpc-widget.json", {
+		hasUI: true,
+		mode: "rpc",
+		ui: fakeUi.ui,
+	});
+
+	const tool = pi.tools.get("bg_watch");
+	assert.ok(tool);
+	try {
+		await tool.execute("test", { action: "watch", pid, label: "RPC 任务" });
+		assert.ok(Array.isArray(fakeUi.widgetValue));
+		assert.equal(fakeUi.widgetValue.length, 2);
+		assert.match(fakeUi.widgetValue[0], /bg-watch · 1\/1 running/);
+		assert.match(fakeUi.widgetValue[1], /RPC 任务/);
+	} finally {
+		await tool.execute("test", { action: "cancel", pid });
+		child.kill("SIGKILL");
+		pi.handlers.get("session_shutdown")();
+	}
 });
 
 after(async () => {

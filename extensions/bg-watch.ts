@@ -709,20 +709,31 @@ export default function (pi: ExtensionAPI) {
 		private readonly tui: TUI;
 		private readonly theme: Theme;
 		private readonly view = new BoundedTextView();
+		private readonly onToggleCollapsed: () => void;
 		private readonly onTogglePid: (pid: number) => void;
 		private lines: string[] = [];
 		private taskRows: WidgetTaskRow[] = [];
+		private collapsed = true;
 		private lastScrollTop = 0;
 		private frame = 0;
 		private bodyHeight = MAX_WIDGET_LINES - 1;
 		private timer: ReturnType<typeof setInterval> | null = null;
 		private disposed = false;
 
-		constructor(tui: TUI, theme: Theme, lines: string[], taskRows: WidgetTaskRow[], onTogglePid: (pid: number) => void) {
+		constructor(
+			tui: TUI,
+			theme: Theme,
+			lines: string[],
+			taskRows: WidgetTaskRow[],
+			collapsed: boolean,
+			onToggleCollapsed: () => void,
+			onTogglePid: (pid: number) => void,
+		) {
 			this.tui = tui;
 			this.theme = theme;
+			this.onToggleCollapsed = onToggleCollapsed;
 			this.onTogglePid = onTogglePid;
-			this.setLines(lines, taskRows);
+			this.setState(lines, taskRows, collapsed);
 			this.timer = setInterval(() => {
 				if (this.disposed) return;
 				this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
@@ -731,11 +742,12 @@ export default function (pi: ExtensionAPI) {
 			this.timer.unref?.();
 		}
 
-		setLines(lines: string[], taskRows: WidgetTaskRow[]): void {
+		setState(lines: string[], taskRows: WidgetTaskRow[], collapsed: boolean): void {
 			if (this.disposed) return;
 			this.lines = lines;
 			this.taskRows = taskRows;
-			if (this.view.isFollowingEnd) this.view.scrollToEnd();
+			this.collapsed = collapsed;
+			if (!collapsed && this.view.isFollowingEnd) this.view.scrollToEnd();
 			this.tui.requestRender();
 		}
 
@@ -743,13 +755,21 @@ export default function (pi: ExtensionAPI) {
 			if (this.disposed) return [];
 			const [header = "bg-watch", ...body] = this.lines;
 			const icon = this.theme.fg("accent", SPINNER_FRAMES[this.frame]);
+			const chevron = this.collapsed ? "▸" : "▾";
+			if (this.collapsed) {
+				this.lastScrollTop = 0;
+				const hint = this.tui.mode === "fullscreen" ? "点击展开列表" : "Ctrl+Shift+B 展开列表";
+				return [truncateToWidth(`${icon} ${chevron} ${header} · ${hint}`, width)];
+			}
 			// Total rows cap: 12, or shrink to terminal height (title + body).
 			const maxTotal = Math.min(MAX_WIDGET_LINES, this.tui.terminal.rows - 1);
 			this.bodyHeight = Math.max(1, maxTotal - 1);
 			const clipped = this.view.render(body, width, this.bodyHeight, () => this.tui.requestRender());
 			this.lastScrollTop = this.view.scrollTop;
-			const hint = this.tui.mode === "fullscreen" ? "点击任务展开/收起" : "Ctrl+Shift+B 全部展开/收起";
-			return [truncateToWidth(`${icon} ${header} · ${hint}`, width), ...clipped];
+			const hint = this.tui.mode === "fullscreen"
+				? "点击标题收起 · 点击任务看摘要"
+				: "Ctrl+Shift+B 切换摘要/收起";
+			return [truncateToWidth(`${icon} ${chevron} ${header} · ${hint}`, width), ...clipped];
 		}
 
 		invalidate(): void {}
@@ -758,16 +778,20 @@ export default function (pi: ExtensionAPI) {
 			if (this.disposed) return;
 			if (this.tui.mode !== "fullscreen") return;
 			if (event.type !== "click" || event.button !== "left") return;
-			const sourceIndex = event.y <= 0 ? 0 : event.y + this.lastScrollTop;
+			if (event.y === 0) {
+				this.onToggleCollapsed();
+				return { handled: true };
+			}
+			if (this.collapsed || event.y < 0) return;
+			const sourceIndex = event.y + this.lastScrollTop;
 			const hit = this.taskRows.find((row) => sourceIndex >= row.start && sourceIndex < row.end);
 			if (!hit) return;
 			this.onTogglePid(hit.pid);
-			this.tui.requestRender();
 			return { handled: true };
 		}
 
 		scrollBy(delta: number): void {
-			if (this.disposed) return;
+			if (this.disposed || this.collapsed) return;
 			this.view.scrollBy(delta);
 			this.tui.requestRender();
 		}
@@ -889,15 +913,22 @@ export default function (pi: ExtensionAPI) {
 	let widgetComponent: BackgroundTaskWidget | null = null;
 	let activeLogPanel: LiveLogPanel | null = null;
 	let widgetMountRequested = false;
+	let widgetCollapsed = true;
 	const expandedPids = new Set<number>();
 	let latestWidgetLines: string[] = [];
 	let latestTaskRows: WidgetTaskRow[] = [];
 
 	// ── TUI Display ──
 
-	function buildWidgetLines(active: WatchRecord[], expandedPids: ReadonlySet<number>, interactive: boolean): { lines: string[]; taskRows: WidgetTaskRow[] } {
+	function buildWidgetLines(
+		active: WatchRecord[],
+		expandedPids: ReadonlySet<number>,
+		interactive: boolean,
+		collapsed: boolean,
+	): { lines: string[]; taskRows: WidgetTaskRow[] } {
 		const running = active.filter((record) => isAlive(record.pid)).length;
 		const lines = [`bg-watch · ${running}/${active.length} running`];
+		if (interactive && collapsed) return { lines, taskRows: [] };
 		const taskRows: WidgetTaskRow[] = [];
 		for (const record of active) {
 			const alive = isAlive(record.pid);
@@ -922,13 +953,19 @@ export default function (pi: ExtensionAPI) {
 		return { lines, taskRows };
 	}
 
+	function toggleWidgetCollapsed(): void {
+		widgetCollapsed = !widgetCollapsed;
+		refreshUI();
+	}
+
 	function togglePidExpanded(pid: number): void {
 		if (expandedPids.has(pid)) expandedPids.delete(pid);
 		else expandedPids.add(pid);
 		refreshUI();
 	}
 
-	function clearExpandedPids(): void {
+	function resetWidgetState(): void {
+		widgetCollapsed = true;
 		expandedPids.clear();
 	}
 
@@ -944,6 +981,7 @@ export default function (pi: ExtensionAPI) {
 		if (active.length === 0) {
 			uiRef.setStatus("bg-watch", undefined);
 			disposeWidget();
+			resetWidgetState();
 			latestWidgetLines = [];
 			latestTaskRows = [];
 			uiRef.setWidget("bg-watch", undefined);
@@ -953,7 +991,7 @@ export default function (pi: ExtensionAPI) {
 		const running = active.filter((record) => isAlive(record.pid)).length;
 		uiRef.setStatus("bg-watch", `● ${running} bg task${running > 1 ? "s" : ""} running`);
 		if (!uiRef.isTui) {
-			latestWidgetLines = buildWidgetLines(active, expandedPids, false).lines;
+			latestWidgetLines = buildWidgetLines(active, expandedPids, false, false).lines;
 			latestTaskRows = [];
 			const capped = latestWidgetLines.length > MAX_WIDGET_LINES
 				? [...latestWidgetLines.slice(0, MAX_WIDGET_LINES - 1), `  … ${latestWidgetLines.length - MAX_WIDGET_LINES + 1} more lines`]
@@ -962,7 +1000,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
-		const built = buildWidgetLines(active, expandedPids, true);
+		const built = buildWidgetLines(active, expandedPids, true, widgetCollapsed);
 		latestWidgetLines = built.lines;
 		latestTaskRows = built.taskRows;
 		if (!widgetMountRequested) {
@@ -970,25 +1008,42 @@ export default function (pi: ExtensionAPI) {
 			uiRef.setWidget(
 				"bg-watch",
 				(tui, theme) => {
-					const component = new BackgroundTaskWidget(tui, theme, latestWidgetLines, latestTaskRows, togglePidExpanded);
+					const component = new BackgroundTaskWidget(
+						tui,
+						theme,
+						latestWidgetLines,
+						latestTaskRows,
+						widgetCollapsed,
+						toggleWidgetCollapsed,
+						togglePidExpanded,
+					);
 					widgetComponent = component;
 					return component;
 				},
 				{ placement: "aboveEditor" },
 			);
 		}
-		widgetComponent?.setLines(latestWidgetLines, latestTaskRows);
+		widgetComponent?.setState(latestWidgetLines, latestTaskRows, widgetCollapsed);
 	}
 	tmuxDidUpdate = () => refreshUI();
 
 	pi.registerShortcut(Key.ctrlShift("b"), {
-		description: "Toggle bg-watch log summary",
+		description: "Cycle bg-watch widget: collapsed -> list -> summaries",
 		handler: () => {
 			const active = listActive();
 			if (active.length === 0) return;
-			const allExpanded = active.every((record) => expandedPids.has(record.pid));
-			if (allExpanded) expandedPids.clear();
-			else for (const record of active) expandedPids.add(record.pid);
+			if (widgetCollapsed) {
+				widgetCollapsed = false;
+				expandedPids.clear();
+			} else {
+				const allExpanded = active.every((record) => expandedPids.has(record.pid));
+				if (allExpanded) {
+					widgetCollapsed = true;
+					expandedPids.clear();
+				} else {
+					for (const record of active) expandedPids.add(record.pid);
+				}
+			}
 			refreshUI();
 		},
 	});
@@ -1488,7 +1543,7 @@ export default function (pi: ExtensionAPI) {
 		activeLogPanel?.close();
 		activeLogPanel = null;
 		uiRef = null;
-		clearExpandedPids();
+		resetWidgetState();
 
 		// capture UI ref for widget/status updates
 		if (ctx.hasUI) {
@@ -1532,6 +1587,6 @@ export default function (pi: ExtensionAPI) {
 		activeLogPanel = null;
 		uiRef = null;
 		currentSessionId = undefined;
-		clearExpandedPids();
+		resetWidgetState();
 	});
 }

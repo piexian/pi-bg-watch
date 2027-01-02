@@ -17,7 +17,7 @@ Watches background processes and automatically notifies the session when they ex
 | `cancel` | Stop monitoring (target process keeps running) |
 | `kill` | Terminate target process (SIGTERM → grace period → SIGKILL) |
 
-**TUI integration**: Static footer status line (`● 2 bg tasks running`); the widget above the editor uses a theme-accent animation and lists active tasks with elapsed time (up to 12 lines), collapsed per task by default; click a task row in fullscreen mode to expand or collapse up to 3 progress-summary lines, while regular TUI uses `Ctrl+Shift+B` to expand or collapse all and `Ctrl+Shift+PgUp/PgDn` to scroll.
+**TUI integration**: Static footer status line (`● 2 bg tasks running`); the widget above the editor uses a theme-accent animation and starts collapsed to a single header line (`⠋ ▸ bg-watch · 2/2 running`), expanding to list active tasks with elapsed time (up to 12 lines). In fullscreen mode, click the header row to expand or collapse the list and click a task row to toggle up to 3 progress-summary lines; `Ctrl+Shift+B` cycles through collapsed → task list → all summaries, and `Ctrl+Shift+PgUp/PgDn` scrolls.
 
 **Log panel**: `/bg-watch logs <pid>` opens a panel with `↑↓`/`PgUp`/`PgDn`/`Home`/`End` scrolling; scrolling up pauses follow and `End` resumes; `Esc`/`q` closes. Title and hints stay fixed; content refreshes every second.
 
