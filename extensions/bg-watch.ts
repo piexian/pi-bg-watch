@@ -22,7 +22,7 @@ import { Key, matchesKey, replaceControlCharacters, ScrollView, stripTerminalSeq
 import { Type } from "typebox";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -100,10 +100,6 @@ function getStateDir(): string {
 
 function statePath(pid: number, stateDir = getStateDir()): string {
 	return join(stateDir, `${pid}.json`);
-}
-
-function donePath(pid: number, stateDir = getStateDir()): string {
-	return join(stateDir, `${pid}.done.json`);
 }
 
 function ensureDir(stateDir = getStateDir()): void {
@@ -208,6 +204,26 @@ export function hasDoneForSession(currentSessionId: string | undefined, stateDir
 		} catch { /* cleanupStaleRecords applies the corruption grace period */ }
 	}
 	return false;
+}
+
+type PendingDone = {
+	filePath: string;
+	done: DoneRecord;
+};
+
+function findDoneForPid(pid: number, currentSessionId: string | undefined, stateDir = getStateDir()): PendingDone[] {
+	if (!currentSessionId) return [];
+	ensureDir(stateDir);
+	const matches: PendingDone[] = [];
+	for (const f of readdirSync(stateDir)) {
+		if (!f.endsWith(".done.json")) continue;
+		const filePath = join(stateDir, f);
+		try {
+			const done = JSON.parse(readFileSync(filePath, "utf8")) as DoneRecord;
+			if (done.pid === pid && done.sessionId === currentSessionId) matches.push({ filePath, done });
+		} catch { /* cleanupStaleRecords applies the corruption grace period */ }
+	}
+	return matches;
 }
 
 type DoneCheckerOptions = {
@@ -547,8 +563,8 @@ async function readProgressAsync(source: ProgressSource | undefined, opts: { ali
 const WATCHER_SOURCE = `
 const fs = require("node:fs");
 const path = require("node:path");
-const [pid, stateDir, intervalMs, maxMs] = [
-  Number(process.argv[1]), process.argv[2], Number(process.argv[3]), Number(process.argv[4])
+const [pid, stateDir, intervalMs, maxMs, watchStartedAt] = [
+  Number(process.argv[1]), process.argv[2], Number(process.argv[3]), Number(process.argv[4]), process.argv[5]
 ];
 const startedAt = Date.now();
 const timer = setInterval(() => {
@@ -561,7 +577,7 @@ const timer = setInterval(() => {
     let record = {};
     try { record = JSON.parse(fs.readFileSync(recordPath, "utf8")); } catch {}
     const done = { ...record, exitCode: null, finishedAt: Date.now(), timedOut };
-    const donePath = path.join(stateDir, pid + ".done.json");
+    const donePath = path.join(stateDir, pid + "." + watchStartedAt + "." + process.pid + ".done.json");
     const tempPath = donePath + "." + process.pid + "." + Date.now() + "." + Math.random().toString(16).slice(2) + ".tmp";
     try {
       fs.writeFileSync(tempPath, JSON.stringify(done));
@@ -574,6 +590,60 @@ const timer = setInterval(() => {
   }
 }, intervalMs);
 `;
+
+type StartWatcherOptions = {
+	stateDir?: string;
+	spawnProcess?: typeof spawn;
+};
+
+function readWatchRecord(pid: number, stateDir = getStateDir()): WatchRecord | null {
+	try {
+		return JSON.parse(readFileSync(statePath(pid, stateDir), "utf8")) as WatchRecord;
+	} catch {
+		return null;
+	}
+}
+
+export function startWatcher(record: WatchRecord, options: StartWatcherOptions = {}): number {
+	const stateDir = options.stateDir ?? getStateDir();
+	const spawnProcess = options.spawnProcess ?? spawn;
+	const recordPath = statePath(record.pid, stateDir);
+	ensureDir(stateDir);
+	atomicWriteJson(recordPath, record);
+
+	let watcher: ReturnType<typeof spawn>;
+	try {
+		watcher = spawnProcess(
+			process.execPath,
+			["-e", WATCHER_SOURCE, String(record.pid), stateDir, String(WATCH_INTERVAL_MS), String(MAX_WATCH_MS), String(record.startedAt)],
+			{ detached: true, stdio: "ignore" },
+		);
+	} catch (error) {
+		removeFile(recordPath);
+		throw new Error(`bg-watch watcher 启动失败：${String(error)}`);
+	}
+
+	watcher.once("error", (error) => {
+		const current = readWatchRecord(record.pid, stateDir);
+		if (current?.sessionId === record.sessionId && current?.startedAt === record.startedAt) removeFile(recordPath);
+		console.error(`[bg-watch] watcher 启动失败（PID ${record.pid}）：`, error);
+	});
+	const watcherPid = watcher.pid;
+	if (typeof watcherPid !== "number" || watcherPid <= 0) {
+		removeFile(recordPath);
+		throw new Error("bg-watch watcher 启动失败：没有有效的 watcher PID");
+	}
+	try {
+		record.watcherPid = watcherPid;
+		atomicWriteJson(recordPath, record);
+	} catch (error) {
+		killPid(watcherPid, "SIGKILL");
+		removeFile(recordPath);
+		throw new Error(`bg-watch watcher 状态写入失败：${String(error)}`);
+	}
+	watcher.unref();
+	return watcherPid;
+}
 
 // ─── Main Extension ────────────────────────────────────────
 
@@ -939,47 +1009,6 @@ export default function (pi: ExtensionAPI) {
 
 	// ── Internal Methods ──
 
-	function startWatcher(record: WatchRecord): number {
-		const stateDir = getStateDir();
-		const recordPath = statePath(record.pid, stateDir);
-		ensureDir(stateDir);
-		atomicWriteJson(recordPath, record);
-
-		let watcher: ReturnType<typeof spawn>;
-		try {
-			watcher = spawn(
-				process.execPath,
-				["-e", WATCHER_SOURCE, String(record.pid), stateDir, String(WATCH_INTERVAL_MS), String(MAX_WATCH_MS)],
-				{ detached: true, stdio: "ignore" },
-			);
-		} catch (error) {
-			removeFile(recordPath);
-			throw new Error(`bg-watch watcher 启动失败：${String(error)}`);
-		}
-
-		const watcherPid = watcher.pid;
-		if (typeof watcherPid !== "number" || watcherPid <= 0) {
-			watcher.kill();
-			removeFile(recordPath);
-			throw new Error("bg-watch watcher 启动失败：没有有效的 watcher PID");
-		}
-		watcher.once("error", (error) => {
-			const current = loadRecord(record.pid);
-			if (current?.sessionId === record.sessionId && current?.startedAt === record.startedAt) removeFile(recordPath);
-			console.error(`[bg-watch] watcher 启动失败（PID ${record.pid}）：`, error);
-		});
-		try {
-			record.watcherPid = watcherPid;
-			atomicWriteJson(recordPath, record);
-		} catch (error) {
-			watcher.kill();
-			removeFile(recordPath);
-			throw new Error(`bg-watch watcher 状态写入失败：${String(error)}`);
-		}
-		watcher.unref();
-		return watcherPid;
-	}
-
 	function removeWatch(pid: number): void {
 		// load record to get watcherPid
 		const rec = loadRecord(pid);
@@ -991,11 +1020,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function loadRecord(pid: number): WatchRecord | null {
-		try {
-			return JSON.parse(readFileSync(statePath(pid), "utf8")) as WatchRecord;
-		} catch {
-			return null;
-		}
+		return readWatchRecord(pid);
 	}
 
 	/** List active watches belonging to the current session only */
@@ -1200,22 +1225,24 @@ export default function (pi: ExtensionAPI) {
 					removeWatch(pid);
 				}
 				if (!isAlive(pid)) {
-					// process exited: check for unconsumed done file, deliver notification immediately
-					const dp = donePath(pid);
-					if (existsSync(dp)) {
+					// process exited: check for an unconsumed done file and deliver its notification immediately
+					const pendingDone = findDoneForPid(pid, currentSessionId);
+					if (pendingDone.length > 0) {
+						const { filePath, done } = pendingDone[0];
+						removeFile(filePath);
 						try {
-							const done = JSON.parse(readFileSync(dp, "utf8")) as DoneRecord;
-							if (currentSessionId && done.sessionId === currentSessionId) {
-								removeFile(dp);
-								await notifyDone(done);
-								refreshUI();
-								return { content: [{ type: "text", text: `PID ${pid} 已退出，完成通知已补发。无需重新挂监控。` }], details: undefined };
-							}
+							await notifyDone(done);
 						} catch (error) {
+							atomicWriteJson(filePath, done);
 							console.error(`[bg-watch] 完成文件暂时无法补发（PID ${pid}）：`, error);
-							refreshUI();
 							return { content: [{ type: "text", text: `PID ${pid} 的完成文件暂时无法处理，文件将保留并稍后重试。` }], details: undefined, isError: true };
 						}
+						try {
+							refreshUI();
+						} catch (error) {
+							console.error(`[bg-watch] 完成通知已补发，但 UI 刷新失败（PID ${pid}）：`, error);
+						}
+						return { content: [{ type: "text", text: `PID ${pid} 已退出，完成通知已补发。无需重新挂监控。` }], details: undefined };
 					}
 					return { content: [{ type: "text", text: `PID ${pid} 不存在或已退出，无法挂监控。` }], details: undefined, isError: true };
 				}
@@ -1247,8 +1274,8 @@ export default function (pi: ExtensionAPI) {
 			if (action === "status") {
 				const rec = loadRecord(pid);
 				if (!rec) {
-					// may have completed, check done file
-					if (existsSync(donePath(pid))) {
+					// may have completed, check done files for this PID and session
+					if (findDoneForPid(pid, currentSessionId).length > 0) {
 						return { content: [{ type: "text", text: `PID ${pid} 已完成但通知尚未消费，等待下一轮 checker 处理。` }], details: undefined };
 					}
 					return { content: [{ type: "text", text: `PID ${pid} 不在监控列表中。` }], details: undefined, isError: true };

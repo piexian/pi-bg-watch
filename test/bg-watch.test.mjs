@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ const {
 	CORRUPT_GRACE_MS,
 	createDoneChecker,
 	DONE_RETENTION_MS,
+	startWatcher,
 } = await import("../extensions/bg-watch.ts");
 
 const filePath = (name) => join(stateDir, name);
@@ -37,7 +38,7 @@ async function exists(path) {
 async function waitFor(predicate, timeoutMs = 12_000) {
 	const deadline = Date.now() + timeoutMs;
 	while (Date.now() < deadline) {
-		if (predicate()) return;
+		if (await predicate()) return;
 		await new Promise((resolve) => setTimeout(resolve, 100));
 	}
 	assert.fail("等待异步条件超时");
@@ -253,6 +254,154 @@ test("re-watching an exited PID does not steal another session's done file", asy
 	assert.equal(result.isError, true);
 	assert.equal(pi.messages.length, 0);
 	assert.equal(await exists(filePath(`${deadPid}.done.json`)), true);
+
+	pi.handlers.get("session_shutdown")();
+});
+
+test("startWatcher handles an invalid PID without killing or leaking an error event", async () => {
+	await rm(stateDir, { recursive: true, force: true });
+	const watcher = new EventEmitter();
+	let killCalls = 0;
+	watcher.pid = undefined;
+	watcher.kill = () => {
+		killCalls += 1;
+		return true;
+	};
+	const spawnProcess = () => {
+		setImmediate(() => watcher.emit("error", new Error("spawn failed")));
+		return watcher;
+	};
+	const record = {
+		pid: 123456,
+		label: "invalid watcher",
+		sessionId: "session-invalid-watcher",
+		ownerPid: process.pid,
+		startedAt: Date.now(),
+	};
+
+	const originalConsoleError = console.error;
+	console.error = () => {};
+	try {
+		assert.throws(
+			() => startWatcher(record, { stateDir, spawnProcess }),
+			/没有有效的 watcher PID/,
+		);
+		await new Promise((resolve) => setImmediate(resolve));
+	} finally {
+		console.error = originalConsoleError;
+	}
+
+	assert.equal(killCalls, 0);
+	assert.equal(await exists(filePath(`${record.pid}.json`)), false);
+});
+
+test("re-watching an exited PID restores its done file when notification fails", async () => {
+	await rm(stateDir, { recursive: true, force: true });
+	const deadPid = await getDeadPid();
+	const pi = createFakePi();
+	pi.sendMessage = () => {
+		throw new Error("sendMessage failed");
+	};
+	installExtension(pi);
+	await startSession(pi, "session-notify-failure", "/tmp/pi-bg-watch-notify-failure.json");
+
+	const done = {
+		pid: deadPid,
+		label: "notification failure",
+		sessionId: "session-notify-failure",
+		ownerPid: process.pid,
+		startedAt: Date.now() - 1000,
+		finishedAt: Date.now(),
+		exitCode: 1,
+	};
+	await writeJson(`${deadPid}.done.json`, done);
+
+	const tool = pi.tools.get("bg_watch");
+	assert.ok(tool);
+	const result = await tool.execute("test", { action: "watch", pid: deadPid, label: "re-watch" });
+	assert.equal(result.isError, true);
+	assert.deepEqual(JSON.parse(await readFile(filePath(`${deadPid}.done.json`), "utf8")), done);
+	assert.equal(pi.messages.length, 0);
+
+	pi.handlers.get("session_shutdown")();
+});
+
+test("PID reuse keeps both done files and matches status and re-watch by session", async () => {
+	await rm(stateDir, { recursive: true, force: true });
+	const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 250)"], { stdio: "ignore" });
+	const pid = child.pid;
+	assert.ok(pid);
+
+	const oldDone = {
+		pid,
+		label: "old session task",
+		sessionId: "session-old",
+		ownerPid: process.pid,
+		startedAt: Date.now() - 1000,
+		finishedAt: Date.now(),
+		exitCode: 0,
+	};
+	await writeJson(`${pid}.done.json`, oldDone);
+
+	const pi = createFakePi();
+	installExtension(pi);
+	await startSession(pi, "session-new", "/tmp/pi-bg-watch-session-new.json");
+	startWatcher({
+		pid,
+		label: "new session task",
+		sessionId: "session-new",
+		ownerPid: process.pid,
+		startedAt: Date.now(),
+	}, { stateDir });
+	await once(child, "exit");
+
+	let doneFiles = [];
+	await waitFor(async () => {
+		doneFiles = (await readdir(stateDir)).filter((name) => name.endsWith(".done.json"));
+		return doneFiles.length === 2;
+	});
+	const uniqueDoneName = doneFiles.find((name) => name !== `${pid}.done.json`);
+	assert.ok(uniqueDoneName);
+	assert.deepEqual(JSON.parse(await readFile(filePath(`${pid}.done.json`), "utf8")), oldDone);
+	const newDone = JSON.parse(await readFile(filePath(uniqueDoneName), "utf8"));
+	assert.equal(newDone.pid, pid);
+	assert.equal(newDone.sessionId, "session-new");
+	assert.equal(newDone.label, "new session task");
+
+	const tool = pi.tools.get("bg_watch");
+	assert.ok(tool);
+	const status = await tool.execute("test", { action: "status", pid });
+	assert.equal(status.isError, undefined);
+	assert.match(status.content[0].text, /已完成但通知尚未消费/);
+
+	const rewatch = await tool.execute("test", { action: "watch", pid, label: "re-watch new session" });
+	assert.equal(rewatch.isError, undefined);
+	assert.equal(pi.messages.length, 1);
+	assert.equal(pi.messages[0].message.details.label, "new session task");
+	assert.equal(await exists(filePath(uniqueDoneName)), false);
+	assert.deepEqual(JSON.parse(await readFile(filePath(`${pid}.done.json`), "utf8")), oldDone);
+
+	const legacyChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 50)"], { stdio: "ignore" });
+	const legacyPid = legacyChild.pid;
+	assert.ok(legacyPid);
+	await once(legacyChild, "exit");
+	const legacyDone = {
+		pid: legacyPid,
+		label: "current legacy task",
+		sessionId: "session-new",
+		ownerPid: process.pid,
+		startedAt: Date.now() - 1000,
+		finishedAt: Date.now(),
+		exitCode: 0,
+	};
+	await writeJson(`${legacyPid}.done.json`, legacyDone);
+	const legacyStatus = await tool.execute("test", { action: "status", pid: legacyPid });
+	assert.equal(legacyStatus.isError, undefined);
+	const legacyRewatch = await tool.execute("test", { action: "watch", pid: legacyPid, label: "re-watch legacy" });
+	assert.equal(legacyRewatch.isError, undefined);
+	assert.equal(await exists(filePath(`${legacyPid}.done.json`)), false);
+	assert.equal(pi.messages.length, 2);
+	assert.deepEqual(JSON.parse(await readFile(filePath(`${pid}.done.json`), "utf8")), oldDone);
 
 	pi.handlers.get("session_shutdown")();
 });
