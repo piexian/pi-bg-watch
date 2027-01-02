@@ -86,7 +86,7 @@ bg_watch({ action: "kill", pid: 12345 })
 3. The extension's checker (2s interval) consumes done files and injects a completion message via `pi.sendMessage(msg, { deliverAs: "steer", triggerTurn: true })`
 4. The agent receives the notification as a system message and can act on it — no user input needed
 
-State files live in `~/.pi/agent/bg-watch/`.
+State files live in `~/.pi/agent/bg-watch/` by default; set `PI_BG_WATCH_STATE_DIR` to use an isolated directory.
 
 ## Anti-Polling Design
 
